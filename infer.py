@@ -9,6 +9,7 @@ Two input modes are supported:
 import argparse
 import base64
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -17,6 +18,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 SERVED_MODEL_NAME = "Unlimited-OCR"
 SERVER_URL = "http://127.0.0.1:10000"
@@ -50,23 +53,42 @@ def get_ngram_processor_str():
 def pdf_to_images(pdf_path: str, dpi: int = 300) -> list[str]:
     import fitz
 
-    doc = fitz.open(pdf_path)
+    if not os.path.isfile(pdf_path):
+        raise FileNotFoundError(f"PDF file not found: {pdf_path}")
+
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception as e:
+        raise RuntimeError(f"Failed to open PDF '{pdf_path}': {e}") from e
+
     tmp_dir = tempfile.mkdtemp(prefix="pdf_ocr_")
     image_paths = []
     mat = fitz.Matrix(dpi / 72, dpi / 72)
-    for i, page in enumerate(doc):
-        out_path = os.path.join(tmp_dir, f"page_{i + 1:04d}.png")
-        page.get_pixmap(matrix=mat).save(out_path)
-        image_paths.append(out_path)
-    doc.close()
+    try:
+        for i, page in enumerate(doc):
+            out_path = os.path.join(tmp_dir, f"page_{i + 1:04d}.png")
+            try:
+                page.get_pixmap(matrix=mat).save(out_path)
+            except Exception as e:
+                raise RuntimeError(
+                    f"Failed to render page {i + 1} of '{pdf_path}': {e}"
+                ) from e
+            image_paths.append(out_path)
+    finally:
+        doc.close()
     return image_paths
 
 
 def encode_image(image_path: str) -> dict:
+    if not os.path.isfile(image_path):
+        raise FileNotFoundError(f"Image file not found: {image_path}")
     ext = os.path.splitext(image_path)[1].lower()
     mime = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
-    with open(image_path, "rb") as f:
-        data = base64.b64encode(f.read()).decode("utf-8")
+    try:
+        with open(image_path, "rb") as f:
+            data = base64.b64encode(f.read()).decode("utf-8")
+    except OSError as e:
+        raise OSError(f"Failed to read image '{image_path}': {e}") from e
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
 
 
@@ -118,7 +140,11 @@ def start_server(args):
 
     print(f"Starting SGLang server on GPU {args.gpu}, port {PORT} ...")
     log_file = open(args.server_log, "w", encoding="utf-8")
-    process = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+    try:
+        process = subprocess.Popen(cmd, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+    except OSError as e:
+        log_file.close()
+        raise RuntimeError(f"Failed to start SGLang server process: {e}") from e
     process._log_file = log_file
     print(f"Server PID: {process.pid}")
 
@@ -145,13 +171,18 @@ def stop_server(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
-    process._log_file.close()
+    finally:
+        try:
+            process._log_file.close()
+        except Exception:
+            pass
 
 
 def collect_stream_silent(resp, output_file: str | None) -> dict:
     chunks = []
     token_count = 0
     first_token_time = None
+    malformed_chunks = 0
     f = open(output_file, "w", encoding="utf-8") if output_file else None
     try:
         for raw_line in resp.iter_lines():
@@ -166,7 +197,13 @@ def collect_stream_silent(resp, output_file: str | None) -> dict:
             try:
                 chunk = json.loads(data)
                 delta = chunk["choices"][0]["delta"].get("content", "")
-            except (json.JSONDecodeError, KeyError):
+            except json.JSONDecodeError as e:
+                malformed_chunks += 1
+                logger.warning("Malformed JSON in stream chunk: %s", e)
+                continue
+            except (KeyError, IndexError, TypeError) as e:
+                malformed_chunks += 1
+                logger.warning("Unexpected stream chunk structure: %s", e)
                 continue
             if not delta:
                 continue
@@ -180,9 +217,24 @@ def collect_stream_silent(resp, output_file: str | None) -> dict:
         if f:
             f.close()
 
+    if malformed_chunks > 0:
+        logger.warning(
+            "Encountered %d malformed chunk(s) while streaming response",
+            malformed_chunks,
+        )
+
     end_time = time.time()
     decode_time = (end_time - first_token_time) if first_token_time and token_count > 1 else 0
     return {"tokens": token_count, "decode_time": decode_time, "text": "".join(chunks)}
+
+
+class InferenceError(Exception):
+    """Raised when inference for a single image fails after all retries."""
+
+    def __init__(self, image_path: str, cause: Exception):
+        self.image_path = image_path
+        self.cause = cause
+        super().__init__(f"Inference failed for '{image_path}': {cause}")
 
 
 def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
@@ -202,6 +254,7 @@ def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
         }
 
     name = os.path.basename(image_path)
+    last_exception = None
     for attempt in range(MAX_RETRIES):
         try:
             resp = requests.post(
@@ -212,6 +265,10 @@ def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
                 stream=True,
             )
             if resp.status_code == 502 and attempt < MAX_RETRIES - 1:
+                logger.warning(
+                    "[%d] %s: server returned 502, retry %d/%d",
+                    idx, name, attempt + 1, MAX_RETRIES,
+                )
                 time.sleep(3 * (attempt + 1))
                 continue
             resp.raise_for_status()
@@ -219,12 +276,17 @@ def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
             print(f"  [{idx}] {name}: {result['tokens']} tokens, {result['decode_time']:.1f}s")
             return result
         except Exception as e:
+            last_exception = e
             if attempt < MAX_RETRIES - 1:
-                print(f"  [{idx}] {name}: retry {attempt + 1}/{MAX_RETRIES} ({e})")
+                logger.warning(
+                    "[%d] %s: retry %d/%d (%s)", idx, name, attempt + 1, MAX_RETRIES, e
+                )
                 time.sleep(3 * (attempt + 1))
                 continue
-            print(f"  [{idx}] {name}: FAILED ({e})")
-            return {"tokens": 0, "decode_time": 0, "text": ""}
+            logger.error("[%d] %s: FAILED after %d attempts: %s", idx, name, MAX_RETRIES, e)
+            raise InferenceError(image_path, e) from e
+
+    raise InferenceError(image_path, last_exception)
 
 
 def collect_dataset_images(image_dir: str) -> list[str]:
@@ -239,6 +301,8 @@ def collect_dataset_images(image_dir: str) -> list[str]:
 
 def build_jobs(args) -> list[tuple[str, str | None]]:
     if args.pdf:
+        if not os.path.isfile(args.pdf):
+            raise FileNotFoundError(f"PDF file not found: {args.pdf}")
         image_files = pdf_to_images(args.pdf, dpi=PDF_DPI)
         prefix = os.path.splitext(os.path.basename(args.pdf))[0]
         jobs = []
@@ -251,7 +315,11 @@ def build_jobs(args) -> list[tuple[str, str | None]]:
 
     if not args.image_dir:
         raise ValueError("Either --image_dir or --pdf is required")
+    if not os.path.isdir(args.image_dir):
+        raise FileNotFoundError(f"Image directory not found: {args.image_dir}")
     image_files = collect_dataset_images(args.image_dir)
+    if not image_files:
+        raise ValueError(f"No image files found in '{args.image_dir}'")
 
     jobs = []
     for image_path in image_files:
@@ -274,13 +342,19 @@ def run(args):
 
     wall_start = time.time()
     results = []
+    failed = []
     with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
         futures = {
             executor.submit(infer_one, image_path, output_file, args, i + 1): image_path
             for i, (image_path, output_file) in enumerate(jobs)
         }
         for future in as_completed(futures):
-            results.append(future.result())
+            image_path = futures[future]
+            try:
+                results.append(future.result())
+            except InferenceError as e:
+                failed.append(image_path)
+                logger.error("%s", e)
 
     wall_time = time.time() - wall_start
     total_tokens = sum(r["tokens"] for r in results)
@@ -288,6 +362,10 @@ def run(args):
     print(f"\n{'=' * 60}")
     print("Concurrent Results:")
     print(f"  Requests: {successful}/{len(jobs)}")
+    if failed:
+        print(f"  Failed: {len(failed)}/{len(jobs)}")
+        for path in failed:
+            print(f"    - {path}")
     print(f"  Total tokens: {total_tokens}")
     print(f"  Wall time: {wall_time:.2f}s")
     if wall_time > 0:
@@ -298,6 +376,12 @@ def run(args):
         print(f"  Avg tokens/request: {avg_tokens:.0f}")
         print(f"  Avg decode_time/request: {avg_decode:.2f}s")
     print(f"{'=' * 60}")
+
+    if failed:
+        raise RuntimeError(
+            f"{len(failed)}/{len(jobs)} inference request(s) failed. "
+            "See logs above for details."
+        )
 
 
 def parse_args():
@@ -317,6 +401,11 @@ def parse_args():
 
 
 def main():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     args = parse_args()
     server_process = start_server(args)
     try:
