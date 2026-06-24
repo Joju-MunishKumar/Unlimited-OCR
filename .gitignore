@@ -25,6 +25,10 @@ htmlcov/
 .ruff_cache/
 .ipynb_checkpoints/
 
+# Secrets and environment files
+.env
+.env.*
+
 # Local runtime outputs
 outputs/
 log/
