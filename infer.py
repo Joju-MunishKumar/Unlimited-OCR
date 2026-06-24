@@ -10,6 +10,7 @@ import argparse
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ import requests
 
 SERVED_MODEL_NAME = "Unlimited-OCR"
 SERVER_URL = "http://127.0.0.1:10000"
-HOST = "0.0.0.0"
+HOST = "127.0.0.1"
 PORT = 10000
 SERVER_TIMEOUT = 300
 PDF_DPI = 300
@@ -34,6 +35,8 @@ NO_REPEAT_NGRAM_SIZE = 35
 NGRAM_WINDOW = 128
 REQUEST_TIMEOUT = 1200
 MAX_RETRIES = 5
+MAX_IMAGE_SIZE_BYTES = 200 * 1024 * 1024  # 200 MB per image
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 NO_REPEAT_NGRAM_PROCESSOR_STR = None
 
 
@@ -47,11 +50,26 @@ def get_ngram_processor_str():
     return NO_REPEAT_NGRAM_PROCESSOR_STR
 
 
+_TEMP_DIRS: list[str] = []
+
+
+def _validate_path_within(path: str, allowed_parent: str) -> str:
+    real = os.path.realpath(path)
+    parent = os.path.realpath(allowed_parent)
+    if not real.startswith(parent + os.sep) and real != parent:
+        raise ValueError(f"Path escapes allowed directory: {path}")
+    return real
+
+
 def pdf_to_images(pdf_path: str, dpi: int = 300) -> list[str]:
     import fitz
 
+    pdf_path = os.path.realpath(pdf_path)
+    if not os.path.isfile(pdf_path):
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
     doc = fitz.open(pdf_path)
     tmp_dir = tempfile.mkdtemp(prefix="pdf_ocr_")
+    _TEMP_DIRS.append(tmp_dir)
     image_paths = []
     mat = fitz.Matrix(dpi / 72, dpi / 72)
     for i, page in enumerate(doc):
@@ -62,8 +80,21 @@ def pdf_to_images(pdf_path: str, dpi: int = 300) -> list[str]:
     return image_paths
 
 
+def cleanup_temp_dirs():
+    for d in _TEMP_DIRS:
+        shutil.rmtree(d, ignore_errors=True)
+    _TEMP_DIRS.clear()
+
+
 def encode_image(image_path: str) -> dict:
     ext = os.path.splitext(image_path)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTS:
+        raise ValueError(f"Unsupported image extension: {ext}")
+    file_size = os.path.getsize(image_path)
+    if file_size > MAX_IMAGE_SIZE_BYTES:
+        raise ValueError(
+            f"Image exceeds size limit ({file_size} > {MAX_IMAGE_SIZE_BYTES}): {image_path}"
+        )
     mime = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
     with open(image_path, "rb") as f:
         data = base64.b64encode(f.read()).decode("utf-8")
@@ -111,7 +142,7 @@ def start_server(args):
         "--disable-overlap-schedule",
         "--skip-server-warmup",
         "--host",
-        HOST,
+        args.host,
         "--port",
         str(PORT),
     ]
@@ -228,12 +259,17 @@ def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
 
 
 def collect_dataset_images(image_dir: str) -> list[str]:
-    exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+    image_dir = os.path.realpath(image_dir)
+    if not os.path.isdir(image_dir):
+        raise FileNotFoundError(f"Image directory not found: {image_dir}")
     image_files = []
     for root, _, files in os.walk(image_dir):
         for name in files:
-            if name.lower().endswith(exts):
-                image_files.append(os.path.join(root, name))
+            if name.lower().endswith(tuple(ALLOWED_IMAGE_EXTS)):
+                full = os.path.realpath(os.path.join(root, name))
+                if not full.startswith(image_dir + os.sep):
+                    continue  # skip symlinks escaping the directory
+                image_files.append(full)
     return sorted(image_files, key=lambda f: os.path.getsize(f), reverse=True)
 
 
@@ -246,6 +282,7 @@ def build_jobs(args) -> list[tuple[str, str | None]]:
             output_file = None
             if args.output_dir:
                 output_file = os.path.join(args.output_dir, f"{prefix}_page_{i + 1:04d}.md")
+                _validate_path_within(output_file, args.output_dir)
             jobs.append((image_path, output_file))
         return jobs
 
@@ -260,6 +297,7 @@ def build_jobs(args) -> list[tuple[str, str | None]]:
             rel = os.path.relpath(image_path, args.image_dir)
             stem = os.path.splitext(rel)[0].replace(os.sep, "__")
             output_file = os.path.join(args.output_dir, f"{stem}.md")
+            _validate_path_within(output_file, args.output_dir)
         jobs.append((image_path, output_file))
     return jobs
 
@@ -313,6 +351,11 @@ def parse_args():
     parser.add_argument("--model_dir", default="baidu/Unlimited-OCR")
     parser.add_argument("--image_mode", choices=("gundam", "base"), default="gundam")
     parser.add_argument("--server_log", default="./log/sglang_server.log")
+    parser.add_argument(
+        "--host",
+        default=HOST,
+        help="Server bind address (default: 127.0.0.1; use 0.0.0.0 only in trusted networks)",
+    )
     return parser.parse_args()
 
 
@@ -323,6 +366,7 @@ def main():
         run(args)
     finally:
         stop_server(server_process)
+        cleanup_temp_dirs()
 
 
 if __name__ == "__main__":
