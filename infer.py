@@ -7,16 +7,22 @@ Two input modes are supported:
 """
 
 import argparse
-import base64
 import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+
+from utils import (
+    build_content,
+    collect_stream,
+    pdf_to_images,
+    retry_request,
+    server_ready,
+)
 
 SERVED_MODEL_NAME = "Unlimited-OCR"
 SERVER_URL = "http://127.0.0.1:10000"
@@ -43,47 +49,13 @@ def get_ngram_processor_str():
         from sglang.srt.sampling.custom_logit_processor import (
             DeepseekOCRNoRepeatNGramLogitProcessor,
         )
+
         NO_REPEAT_NGRAM_PROCESSOR_STR = DeepseekOCRNoRepeatNGramLogitProcessor.to_str()
     return NO_REPEAT_NGRAM_PROCESSOR_STR
 
 
-def pdf_to_images(pdf_path: str, dpi: int = 300) -> list[str]:
-    import fitz
-
-    doc = fitz.open(pdf_path)
-    tmp_dir = tempfile.mkdtemp(prefix="pdf_ocr_")
-    image_paths = []
-    mat = fitz.Matrix(dpi / 72, dpi / 72)
-    for i, page in enumerate(doc):
-        out_path = os.path.join(tmp_dir, f"page_{i + 1:04d}.png")
-        page.get_pixmap(matrix=mat).save(out_path)
-        image_paths.append(out_path)
-    doc.close()
-    return image_paths
-
-
-def encode_image(image_path: str) -> dict:
-    ext = os.path.splitext(image_path)[1].lower()
-    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext.lstrip('.')}"
-    with open(image_path, "rb") as f:
-        data = base64.b64encode(f.read()).decode("utf-8")
-    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
-
-
-def build_content(image_path: str) -> list[dict]:
-    return [{"type": "text", "text": PROMPT}, encode_image(image_path)]
-
-
-def server_ready(server_url: str) -> bool:
-    try:
-        resp = requests.get(f"{server_url}/health", timeout=5)
-        return resp.status_code == 200
-    except requests.RequestException:
-        return False
-
-
 def start_server(args):
-    if server_ready(SERVER_URL):
+    if server_ready(SERVER_URL, timeout=5):
         print(f"Reuse existing SGLang server: {SERVER_URL}")
         return None
 
@@ -127,7 +99,7 @@ def start_server(args):
         if process.poll() is not None:
             log_file.flush()
             raise RuntimeError(f"SGLang server exited early. Check {args.server_log}")
-        if server_ready(SERVER_URL):
+        if server_ready(SERVER_URL, timeout=5):
             print(f"Server ready ({time.time() - start:.0f}s)")
             return process
         time.sleep(3)
@@ -148,47 +120,10 @@ def stop_server(process):
     process._log_file.close()
 
 
-def collect_stream_silent(resp, output_file: str | None) -> dict:
-    chunks = []
-    token_count = 0
-    first_token_time = None
-    f = open(output_file, "w", encoding="utf-8") if output_file else None
-    try:
-        for raw_line in resp.iter_lines():
-            if not raw_line:
-                continue
-            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-            if not line.startswith("data:"):
-                continue
-            data = line[len("data:"):].strip()
-            if data == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data)
-                delta = chunk["choices"][0]["delta"].get("content", "")
-            except (json.JSONDecodeError, KeyError):
-                continue
-            if not delta:
-                continue
-            if first_token_time is None:
-                first_token_time = time.time()
-            token_count += 1
-            chunks.append(delta)
-            if f:
-                f.write(delta)
-    finally:
-        if f:
-            f.close()
-
-    end_time = time.time()
-    decode_time = (end_time - first_token_time) if first_token_time and token_count > 1 else 0
-    return {"tokens": token_count, "decode_time": decode_time, "text": "".join(chunks)}
-
-
 def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
     payload = {
         "model": SERVED_MODEL_NAME,
-        "messages": [{"role": "user", "content": build_content(image_path)}],
+        "messages": [{"role": "user", "content": build_content(PROMPT, image_path)}],
         "temperature": TEMPERATURE,
         "skip_special_tokens": False,
         "stream": True,
@@ -202,29 +137,27 @@ def infer_one(image_path: str, output_file: str | None, args, idx: int) -> dict:
         }
 
     name = os.path.basename(image_path)
-    for attempt in range(MAX_RETRIES):
-        try:
-            resp = requests.post(
-                f"{SERVER_URL}/v1/chat/completions",
-                headers={"Content-Type": "application/json"},
-                data=json.dumps(payload),
-                timeout=REQUEST_TIMEOUT,
-                stream=True,
-            )
-            if resp.status_code == 502 and attempt < MAX_RETRIES - 1:
-                time.sleep(3 * (attempt + 1))
-                continue
-            resp.raise_for_status()
-            result = collect_stream_silent(resp, output_file)
-            print(f"  [{idx}] {name}: {result['tokens']} tokens, {result['decode_time']:.1f}s")
-            return result
-        except Exception as e:
-            if attempt < MAX_RETRIES - 1:
-                print(f"  [{idx}] {name}: retry {attempt + 1}/{MAX_RETRIES} ({e})")
-                time.sleep(3 * (attempt + 1))
-                continue
-            print(f"  [{idx}] {name}: FAILED ({e})")
-            return {"tokens": 0, "decode_time": 0, "text": ""}
+
+    def _attempt(attempt: int):
+        resp = requests.post(
+            f"{SERVER_URL}/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            data=json.dumps(payload),
+            timeout=REQUEST_TIMEOUT,
+            stream=True,
+        )
+        resp.raise_for_status()
+        return collect_stream(resp, output_file=output_file)
+
+    try:
+        result = retry_request(_attempt, max_retries=MAX_RETRIES, backoff_factor=3)
+        print(
+            f"  [{idx}] {name}: {result['tokens']} tokens, {result['decode_time']:.1f}s"
+        )
+        return result
+    except Exception as e:
+        print(f"  [{idx}] {name}: FAILED ({e})")
+        return {"tokens": 0, "decode_time": 0, "text": ""}
 
 
 def collect_dataset_images(image_dir: str) -> list[str]:
@@ -245,7 +178,9 @@ def build_jobs(args) -> list[tuple[str, str | None]]:
         for i, image_path in enumerate(image_files):
             output_file = None
             if args.output_dir:
-                output_file = os.path.join(args.output_dir, f"{prefix}_page_{i + 1:04d}.md")
+                output_file = os.path.join(
+                    args.output_dir, f"{prefix}_page_{i + 1:04d}.md"
+                )
             jobs.append((image_path, output_file))
         return jobs
 
@@ -270,7 +205,9 @@ def run(args):
         os.makedirs(args.output_dir, exist_ok=True)
 
     mode = "pdf_pages" if args.pdf else "dataset_images"
-    print(f"Mode: {mode}, requests={len(jobs)}, concurrency={args.concurrency}, image_mode={args.image_mode}")
+    print(
+        f"Mode: {mode}, requests={len(jobs)}, concurrency={args.concurrency}, image_mode={args.image_mode}"
+    )
 
     wall_start = time.time()
     results = []
@@ -293,7 +230,9 @@ def run(args):
     if wall_time > 0:
         print(f"  System TPS: {total_tokens / wall_time:.2f} tokens/s")
     if successful > 0:
-        avg_decode = sum(r["decode_time"] for r in results if r["tokens"] > 0) / successful
+        avg_decode = (
+            sum(r["decode_time"] for r in results if r["tokens"] > 0) / successful
+        )
         avg_tokens = total_tokens / successful
         print(f"  Avg tokens/request: {avg_tokens:.0f}")
         print(f"  Avg decode_time/request: {avg_decode:.2f}s")
@@ -305,8 +244,16 @@ def parse_args():
         description="SGLang concurrent inference for image datasets or PDF pages.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--image_dir", default="", help="Directory of images for dataset concurrency mode")
-    parser.add_argument("--pdf", default="", help="PDF file; each page is converted and sent as one concurrent request")
+    parser.add_argument(
+        "--image_dir",
+        default="",
+        help="Directory of images for dataset concurrency mode",
+    )
+    parser.add_argument(
+        "--pdf",
+        default="",
+        help="PDF file; each page is converted and sent as one concurrent request",
+    )
     parser.add_argument("--output_dir", default="./outputs")
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--gpu", default="0")
